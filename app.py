@@ -6,7 +6,7 @@ recuperación inmediata sin consumo de IA para documentos previamente nombrados.
 """
 
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timezone
 import hashlib
 import io
 import json
@@ -14,7 +14,7 @@ import logging
 import os
 import re
 import time
-from typing import Any
+from typing import Any, TypedDict
 import zipfile
 
 from google.oauth2 import service_account
@@ -23,33 +23,98 @@ from googleapiclient.errors import HttpError
 from googleapiclient.http import MediaInMemoryUpload, MediaIoBaseDownload
 import google.generativeai as genai
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-import sentry_sdk
 import streamlit as st
-import structlog
-import typing_extensions as typing
+
+try:
+    import structlog
+
+    TIENE_STRUCTLOG = True
+except ImportError:
+    TIENE_STRUCTLOG = False
+
+try:
+    import sentry_sdk
+
+    TIENE_SENTRY = True
+except ImportError:
+    TIENE_SENTRY = False
 
 # ==============================================================================
-# 1. CONFIGURACIÓN DE OBSERVABILIDAD (STRUCTLOG + SENTRY)
+# 1. CONFIGURACIÓN DE PÁGINA (DEBE SER EL PRIMER COMANDO DE STREAMLIT)
 # ==============================================================================
-structlog.configure(
-    processors=[
-        structlog.stdlib.add_log_level,
-        structlog.processors.TimeStamper(fmt="iso"),
-        structlog.processors.JSONRenderer(),
-    ],
-    wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
-    cache_logger_on_first_use=True,
-)
-logger = structlog.get_logger(__name__)
-
-sentry_dsn = st.secrets.get("SENTRY_DSN") or os.getenv("SENTRY_DSN")
-if sentry_dsn:
-    sentry_sdk.init(dsn=sentry_dsn, traces_sample_rate=0.2)
-
-# Configuración de la página de Streamlit
 st.set_page_config(
     page_title="Extractor de Seguros IA", page_icon="🌐", layout="centered"
 )
+
+
+# ==============================================================================
+# 2. CONFIGURACIÓN DE OBSERVABILIDAD ADAPTATIVA (STRUCTLOG / JSON NATIVO)
+# ==============================================================================
+class LoggerJSONNativo:
+    """Logger estructurado en JSON usando la biblioteca estándar de Python."""
+
+    def __init__(self, nombre: str) -> None:
+        self._logger = logging.getLogger(nombre)
+        if not self._logger.handlers:
+            handler = logging.StreamHandler()
+            handler.setFormatter(logging.Formatter("%(message)s"))
+            self._logger.addHandler(handler)
+            self._logger.setLevel(logging.INFO)
+
+    def _emitir(self, nivel: str, evento: str, **kwargs: Any) -> None:
+        payload = {
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "level": nivel,
+            "event": evento,
+            **kwargs,
+        }
+        mensaje = json.dumps(payload, ensure_ascii=False, default=str)
+        getattr(self._logger, nivel)(mensaje)
+
+    def info(self, evento: str, **kwargs: Any) -> None:
+        self._emitir("info", evento, **kwargs)
+
+    def warning(self, evento: str, **kwargs: Any) -> None:
+        self._emitir("warning", evento, **kwargs)
+
+    def error(self, evento: str, **kwargs: Any) -> None:
+        self._emitir("error", evento, **kwargs)
+
+
+if TIENE_STRUCTLOG:
+    structlog.configure(
+        processors=[
+            structlog.stdlib.add_log_level,
+            structlog.processors.TimeStamper(fmt="iso"),
+            structlog.processors.JSONRenderer(),
+        ],
+        wrapper_class=structlog.make_filtering_bound_logger(logging.INFO),
+        cache_logger_on_first_use=True,
+    )
+    logger: Any = structlog.get_logger(__name__)
+else:
+    logger = LoggerJSONNativo(__name__)
+
+
+def obtener_secreto_seguro(clave: str) -> Any:
+    """Lee un secreto de Streamlit o variable de entorno sin lanzar excepción."""
+    try:
+        if clave in st.secrets:
+            return st.secrets[clave]
+    except Exception:
+        pass
+    return os.getenv(clave)
+
+
+def capturar_excepcion_monitoreo(exc: Exception) -> None:
+    """Envía excepciones a Sentry si el SDK está instalado y configurado."""
+    if TIENE_SENTRY:
+        sentry_sdk.capture_exception(exc)
+
+
+sentry_dsn = obtener_secreto_seguro("SENTRY_DSN")
+if TIENE_SENTRY and sentry_dsn:
+    sentry_sdk.init(dsn=str(sentry_dsn), traces_sample_rate=0.2)
 
 st.title("🌐 Extractor de Seguros - Nube Sincronizada")
 st.markdown(
@@ -58,10 +123,13 @@ st.markdown(
 )
 
 # ==============================================================================
-# 2. CONFIGURACIÓN DE SEGURIDAD Y LLAVES
+# 3. CONFIGURACIÓN DE SEGURIDAD Y LLAVES
 # ==============================================================================
-if "GEMINI_API_KEY" in st.secrets and "GCP_SERVICE_ACCOUNT" in st.secrets:
-    genai.configure(api_key=st.secrets["GEMINI_API_KEY"])
+gemini_api_key = obtener_secreto_seguro("GEMINI_API_KEY")
+gcp_service_account = obtener_secreto_seguro("GCP_SERVICE_ACCOUNT")
+
+if gemini_api_key and gcp_service_account:
+    genai.configure(api_key=str(gemini_api_key))
 else:
     st.error(
         "🔑 Falta configurar 'GEMINI_API_KEY' o 'GCP_SERVICE_ACCOUNT' en los secretos de Streamlit."
@@ -81,14 +149,22 @@ if "metadatos_lote" not in st.session_state:
 if "log_drive_cache" not in st.session_state:
     st.session_state.log_drive_cache = None
 
+if "toast_pendiente" not in st.session_state:
+    st.session_state.toast_pendiente = None
+
+# Mostrar notificación diferida tras un st.rerun()
+if st.session_state.toast_pendiente:
+    st.toast(st.session_state.toast_pendiente, icon="✅")
+    st.session_state.toast_pendiente = None
+
 # ID DIRECTO DEL ARCHIVO EN DRIVE (registro_procesados)
 FILE_ID = "1qC9450pvpyFgTOc6uyDegSmdVjWmT4qM"
 
 
 # ==============================================================================
-# 3. MODELOS DE DATOS (PYDANTIC V2 & TYPEDDICT PARA STRUCTURED OUTPUT)
+# 4. MODELOS DE DATOS (PYDANTIC V2 & TYPEDDICT PARA STRUCTURED OUTPUT)
 # ==============================================================================
-class EsquemaPoliza(typing.TypedDict):
+class EsquemaPoliza(TypedDict):
     """Esquema nativo para Structured Output de Google Generative AI."""
 
     nombres: str
@@ -115,22 +191,28 @@ class DatosPolizaIA(BaseModel):
 class RegistroHistoricoDrive(BaseModel):
     """Representa una póliza previamente nombrada y almacenada en Drive."""
 
-    nombre_original: str
-    nombre_nuevo: str
-    fecha_revision: str
+    model_config = ConfigDict(extra="ignore")
+
+    nombre_original: str = Field(default="")
+    nombre_nuevo: str = Field(default="")
+    fecha_revision: str = Field(default="")
 
 
 class EventoActividad(BaseModel):
     """Representa un evento dentro de la bitácora de auditoría en Drive."""
 
-    fecha: str
-    archivo: str
-    estado: str
-    detalle: str
+    model_config = ConfigDict(extra="ignore")
+
+    fecha: str = Field(default="")
+    archivo: str = Field(default="")
+    estado: str = Field(default="")
+    detalle: str = Field(default="")
 
 
 class LogDrive(BaseModel):
     """Estructura raíz validada del archivo JSON de control en Google Drive."""
+
+    model_config = ConfigDict(extra="ignore")
 
     procesados: dict[str, RegistroHistoricoDrive] = Field(default_factory=dict)
     actividad_reciente: list[EventoActividad] = Field(default_factory=list)
@@ -161,15 +243,27 @@ class ResultadoResolucion(BaseModel):
 
 
 # ==============================================================================
-# 4. REPOSITORIO GOOGLE DRIVE Y UTILIDADES DE FORMATEO
+# 5. REPOSITORIO GOOGLE DRIVE Y UTILIDADES DE FORMATEO
 # ==============================================================================
+def obtener_mime_por_extension(extension: str) -> str:
+    """Retorna el MIME type estándar correspondiente a la extensión del archivo."""
+    ext = extension.lower().strip()
+    if ext == ".pdf":
+        return "application/pdf"
+    if ext == ".png":
+        return "image/png"
+    if ext in {".jpg", ".jpeg"}:
+        return "image/jpeg"
+    return "application/octet-stream"
+
+
 def obtener_servicio_drive() -> Any:
     """Construye y retorna el cliente autenticado de Google Drive API v3.
 
     Returns:
         Resource: Instancia del servicio de Google Drive v3.
     """
-    secreto_gcp = st.secrets["GCP_SERVICE_ACCOUNT"]
+    secreto_gcp = obtener_secreto_seguro("GCP_SERVICE_ACCOUNT")
     info_claves = (
         json.loads(secreto_gcp)
         if isinstance(secreto_gcp, str)
@@ -196,10 +290,7 @@ def cargar_log_desde_drive(forzar_recarga: bool = False) -> LogDrive:
     Returns:
         LogDrive: Objeto validado con el diccionario de procesados y actividad.
     """
-    if (
-        not forzar_recarga
-        and st.session_state.log_drive_cache is not None
-    ):
+    if not forzar_recarga and st.session_state.log_drive_cache is not None:
         return st.session_state.log_drive_cache
 
     log_vacio = LogDrive()
@@ -246,6 +337,9 @@ def cargar_log_desde_drive(forzar_recarga: bool = False) -> LogDrive:
             return log_vacio
 
         datos_crudos = json.loads(contenido)
+        if not isinstance(datos_crudos, dict):
+            raise ValueError("La raíz del JSON en Drive no es un objeto válido.")
+
         if "procesados" not in datos_crudos:
             datos_crudos = {
                 "procesados": datos_crudos,
@@ -256,14 +350,14 @@ def cargar_log_desde_drive(forzar_recarga: bool = False) -> LogDrive:
         st.session_state.log_drive_cache = log_validado
         return log_validado
 
-    except (json.JSONDecodeError, ValidationError) as e_val:
+    except (json.JSONDecodeError, ValidationError, ValueError) as e_val:
         logger.warning("drive_json_validation_error", error=str(e_val))
         st.warning(
             "⚠️ Formato JSON inválido detectado en la nube. Reestructurando historial..."
         )
         return log_vacio
     except Exception as e:
-        sentry_sdk.capture_exception(e)
+        capturar_excepcion_monitoreo(e)
         logger.error("drive_unexpected_error", error=str(e))
         st.error(f"❌ Error general al procesar el historial: {e}")
         return log_vacio
@@ -299,7 +393,7 @@ def guardar_log_en_drive(log_actualizado: LogDrive) -> None:
             if intento_drive == 0:
                 time.sleep(2)
             else:
-                sentry_sdk.capture_exception(e)
+                capturar_excepcion_monitoreo(e)
                 logger.error("drive_save_failed", error=str(e))
                 st.error(
                     f"❌ Error al actualizar el historial en Google Drive: {e}"
@@ -376,11 +470,11 @@ def desglosar_nombre_estructurado(
         dict[str, str]: Diccionario con cliente, concepto, numero_poliza y fechas.
     """
     base = nombre_estructurado
-    if base.lower().endswith(extension.lower()):
+    if extension and base.lower().endswith(extension.lower()):
         base = base[: -len(extension)]
 
     patron = (
-        r"^(.*?)\s*-\s*PÓLIZA\s*-\s*(.*?)\s*-\s*(.*?)\s*-\s*VIGENCIA\s*(.*?)\s*AL\s*(.*)\$"
+        r"^(.*?)\s*-\s*PÓLIZA\s*-\s*(.*?)\s*-\s*(.*?)\s*-\s*VIGENCIA\s*(.*?)\s*AL\s*(.*)$"
     )
     coincidencia = re.match(patron, base, re.IGNORECASE)
     if coincidencia:
@@ -405,7 +499,7 @@ def limpiar_respuesta_json(texto_respuesta: str) -> str:
     texto = texto_respuesta.strip()
     if texto.startswith("```"):
         texto = re.sub(r"^```(?:json)?\s*", "", texto)
-        texto = re.sub(r"\s*```\$", "", texto)
+        texto = re.sub(r"\s*```$", "", texto)
     return texto.strip()
 
 
@@ -457,7 +551,7 @@ def registrar_documento_en_sesion(
 
 
 # ==============================================================================
-# 5. ARQUITECTURA STRATEGY PATTERN (RECUPERACIÓN VS. EXTRACCIÓN IA)
+# 6. ARQUITECTURA STRATEGY PATTERN (RECUPERACIÓN VS. EXTRACCIÓN IA)
 # ==============================================================================
 config_generacion = {
     "response_mime_type": "application/json",
@@ -536,7 +630,9 @@ class EstrategiaExtraccionGeminiIA(EstrategiaResolucionDocumento):
         "- Si algún dato no se encuentra en el documento, devuelve una cadena vacía ('') en ese campo, pero NUNCA omitas las claves del JSON."
     )
 
-    def __init__(self, status_placeholder: Any | None = None, etiqueta: str = "") -> None:
+    def __init__(
+        self, status_placeholder: Any | None = None, etiqueta: str = ""
+    ) -> None:
         self.status_placeholder = status_placeholder
         self.etiqueta = etiqueta
 
@@ -552,16 +648,13 @@ class EstrategiaExtraccionGeminiIA(EstrategiaResolucionDocumento):
         Returns:
             ResultadoResolucion: Datos extraídos y validados de la póliza.
         """
-        if doc.extension == ".pdf":
-            mime_type = "application/pdf"
-        elif doc.extension == ".png":
-            mime_type = "image/png"
-        else:
+        mime_type = obtener_mime_por_extension(doc.extension)
+        if mime_type == "application/octet-stream":
             mime_type = "image/jpeg"
 
         intentos_maximos = 3
         tiempos_espera = [8, 15]
-        respuesta = None
+        respuesta: Any = None
 
         for intento in range(intentos_maximos):
             try:
@@ -585,7 +678,7 @@ class EstrategiaExtraccionGeminiIA(EstrategiaResolucionDocumento):
                     ],
                     request_options={"timeout": timeout_actual},
                 )
-                if respuesta and respuesta.text:
+                if respuesta and getattr(respuesta, "text", None):
                     break
             except Exception as e_ia:
                 logger.warning(
@@ -604,7 +697,12 @@ class EstrategiaExtraccionGeminiIA(EstrategiaResolucionDocumento):
                 else:
                     raise e_ia
 
-        texto_limpio = limpiar_respuesta_json(respuesta.text)
+        if respuesta is None or not getattr(respuesta, "text", None):
+            raise RuntimeError(
+                "El modelo de IA devolvió una respuesta vacía tras agotar los reintentos."
+            )
+
+        texto_limpio = limpiar_respuesta_json(str(respuesta.text))
         datos_validados = DatosPolizaIA.model_validate_json(texto_limpio)
 
         nombres = datos_validados.nombres.strip()
@@ -745,7 +843,7 @@ def procesar_lote_documentos(
             errores_lote.append(
                 RuntimeError(f"{doc.nombre_original}: {error_msg}")
             )
-            sentry_sdk.capture_exception(e)
+            capturar_excepcion_monitoreo(e)
             logger.error(
                 "document_processing_failed",
                 archivo=doc.nombre_original,
@@ -787,7 +885,7 @@ def procesar_lote_documentos(
 
 
 # ==============================================================================
-# 6. INTERFAZ DE USUARIO (STREAMLIT)
+# 7. INTERFAZ DE USUARIO (STREAMLIT)
 # ==============================================================================
 archivos_cargados = st.file_uploader(
     "Arrastra aquí los PDFs o imágenes de las pólizas (nuevas o ya nombradas para volver a descargar):",
@@ -856,8 +954,8 @@ if archivos_cargados:
                 ):
                     for doc_rec, res_rec in docs_ya_nombrados:
                         registrar_documento_en_sesion(doc_rec, res_rec)
-                    st.success(
-                        f"✅ {len(docs_ya_nombrados)} documento(s) agregados a la bandeja de descarga y al editor."
+                    st.session_state.toast_pendiente = (
+                        f"{len(docs_ya_nombrados)} documento(s) agregados a la bandeja y al editor."
                     )
                     st.rerun()
 
@@ -865,18 +963,23 @@ if archivos_cargados:
                 "📄 Ver y descargar individualmente los documentos ya nombrados",
                 expanded=True,
             ):
-                for doc_rec, res_rec in docs_ya_nombrados:
+                for idx_rec, (doc_rec, res_rec) in enumerate(docs_ya_nombrados):
                     reg_hist = log_completo.procesados[doc_rec.hash_sha256]
+                    fecha_rev_txt = (
+                        reg_hist.fecha_revision
+                        if reg_hist.fecha_revision
+                        else "Sin fecha registrada"
+                    )
                     st.caption(
                         f"Archivo original: `{doc_rec.nombre_original}` • "
-                        f"Revisado el: **{reg_hist.fecha_revision}**"
+                        f"Revisado el: **{fecha_rev_txt}**"
                     )
                     st.download_button(
                         label=f"⬇️ Volver a descargar: {res_rec.nombre_nuevo}",
                         data=doc_rec.contenido_bytes,
                         file_name=res_rec.nombre_nuevo,
-                        mime="application/octet-stream",
-                        key=f"rec_dl_{doc_rec.hash_sha256}",
+                        mime=obtener_mime_por_extension(doc_rec.extension),
+                        key=f"rec_dl_{idx_rec}_{doc_rec.hash_sha256}",
                     )
 
     col_btn1, col_btn2 = st.columns(2)
@@ -994,7 +1097,7 @@ if st.session_state.metadatos_lote:
             label=f"👁️ Abrir documento original ({meta_actual['nombre_original']}) para verificar datos",
             data=meta_actual["bytes"],
             file_name=meta_actual["nombre_original"],
-            mime="application/octet-stream",
+            mime=obtener_mime_por_extension(meta_actual["extension"]),
             key=f"ver_orig_{hash_seleccionado}",
         )
 
@@ -1079,4 +1182,166 @@ if st.session_state.metadatos_lote:
                     meta_actual["fecha_inicio"] = corregir_formato_fecha(
                         input_f_inicio
                     )
-                    meta_actual["fecha_fin"] = corregir_formato
+                    meta_actual["fecha_fin"] = corregir_formato_fecha(
+                        input_f_fin
+                    )
+
+                    # 3. Sincronizar cambio con el archivo JSON en Google Drive
+                    log_edicion = cargar_log_desde_drive(forzar_recarga=True)
+                    log_edicion.procesados[hash_seleccionado] = (
+                        RegistroHistoricoDrive(
+                            nombre_original=meta_actual["nombre_original"],
+                            nombre_nuevo=nuevo_nombre_editado,
+                            fecha_revision=fecha_hora_edicion.split()[0],
+                        )
+                    )
+                    log_edicion.actividad_reciente.insert(
+                        0,
+                        EventoActividad(
+                            fecha=fecha_hora_edicion,
+                            archivo=meta_actual["nombre_original"],
+                            estado="Éxito",
+                            detalle=f"Editado manualmente: {nuevo_nombre_editado}",
+                        ),
+                    )
+                    log_edicion.actividad_reciente = (
+                        log_edicion.actividad_reciente[:40]
+                    )
+                    guardar_log_en_drive(log_edicion)
+
+                    st.session_state.toast_pendiente = (
+                        f"Nombre actualizado a: {nuevo_nombre_editado}"
+                    )
+                    st.rerun()
+
+# 📦 SECCIÓN DE DESCARGAS DE LA BANDEJA ACTIVA
+archivos_exitosos = {
+    k: v
+    for k, v in st.session_state.archivos_listos.items()
+    if not k.startswith("[ERROR]")
+}
+
+if st.session_state.archivos_listos:
+    st.markdown("---")
+    st.subheader(
+        f"📦 Resultados listos ({len(archivos_exitosos)} disponibles de {len(st.session_state.archivos_listos)} procesados)"
+    )
+
+    if archivos_exitosos:
+        zip_lote_bytes = construir_zip_en_memoria(archivos_exitosos)
+
+        st.download_button(
+            label="💾 Descargar TODO el Lote Organizado (.ZIP)",
+            data=zip_lote_bytes,
+            file_name="polizas_organizadas.zip",
+            mime="application/zip",
+            use_container_width=True,
+            key="btn_zip_completo",
+        )
+
+        st.markdown("### 📄 Descargas Individuales")
+        st.markdown(
+            "Haz clic en cualquier archivo procesado para guardarlo de nuevo con su nombre estructurado:"
+        )
+
+        for nombre_archivo, contenido_bytes in archivos_exitosos.items():
+            llave_boton = hashlib.md5(
+                nombre_archivo.encode("utf-8")
+            ).hexdigest()
+            ext_archivo = os.path.splitext(nombre_archivo)[1].lower()
+
+            st.download_button(
+                label=f"⬇️ Descargar: {nombre_archivo}",
+                data=contenido_bytes,
+                file_name=nombre_archivo,
+                mime=obtener_mime_por_extension(ext_archivo),
+                key=f"final_dl_{llave_boton}",
+            )
+
+# 🔍 CONSULTA DE PÓLIZAS YA NOMBRADAS EN DRIVE
+st.markdown("---")
+with st.expander(
+    "🔍 Buscar en Histórico de Pólizas Ya Nombradas (Google Drive)",
+    expanded=False,
+):
+    st.caption(
+        "Consulta qué archivo original corresponde a una póliza ya nombrada para ubicarlo en tu PC o QNAP y volver a descargarlo."
+    )
+    col_s1, col_s2 = st.columns([3, 1])
+    with col_s1:
+        termino_busqueda = st.text_input(
+            "Buscar por cliente, número de póliza o nombre original:",
+            placeholder="Ej. FARMACIA PUJOLS o 01-0023456",
+            key="buscador_historial_drive",
+        )
+    with col_s2:
+        st.write("")
+        st.write("")
+        if st.button(
+            "🔄 Refrescar Drive",
+            use_container_width=True,
+            key="btn_sync_drive",
+        ):
+            log_completo = cargar_log_desde_drive(forzar_recarga=True)
+            st.rerun()
+
+    items_drive = list(log_completo.procesados.items())
+    if termino_busqueda.strip():
+        q = termino_busqueda.strip().lower()
+        filtrados = [
+            (h, r)
+            for h, r in items_drive
+            if q in r.nombre_nuevo.lower() or q in r.nombre_original.lower()
+        ]
+    else:
+        filtrados = list(reversed(items_drive))[:15]
+
+    if filtrados:
+        for idx_busq, (hash_hist, reg) in enumerate(filtrados[:25]):
+            fecha_hist_txt = (
+                reg.fecha_revision if reg.fecha_revision else "Sin fecha"
+            )
+            st.markdown(
+                f"- **{reg.nombre_nuevo}**  \n"
+                f"  Archivo original: `{reg.nombre_original}` | Fecha revisión: `{fecha_hist_txt}`"
+            )
+            if hash_hist in st.session_state.metadatos_lote:
+                meta_mem = st.session_state.metadatos_lote[hash_hist]
+                st.download_button(
+                    label=f"⬇️ Descargar desde memoria: {meta_mem['nombre_actual']}",
+                    data=meta_mem["bytes"],
+                    file_name=meta_mem["nombre_actual"],
+                    mime=obtener_mime_por_extension(meta_mem["extension"]),
+                    key=f"search_dl_{idx_busq}_{hash_hist}",
+                )
+    else:
+        st.info("No se encontraron pólizas que coincidan con ese criterio.")
+
+# 📊 SECCIÓN DE AUDITORÍA
+st.markdown("---")
+with st.expander(
+    "📊 Panel de Control e Historial de Errores (Google Drive)", expanded=True
+):
+    col1, col2 = st.columns(2)
+    col1.metric("Pólizas en Base de Datos", len(log_completo.procesados))
+    col2.metric(
+        "Eventos de Actividad Grabados",
+        len(log_completo.actividad_reciente),
+    )
+
+    actividades = log_completo.actividad_reciente
+    if actividades:
+        st.markdown("**Últimos movimientos detectados en tu cuenta:**")
+        for act in actividades:
+            if act.estado == "Éxito":
+                st.caption(
+                    f"🟢 **[{act.fecha}]** {act.archivo} ➔ *{act.detalle}*"
+                )
+            else:
+                st.caption(
+                    f"🔴 **[{act.fecha}] FALLÓ:** {act.archivo} ➔ `{act.detalle}`"
+                )
+    else:
+        st.info(
+            "No se registran movimientos en el historial de actividad de este archivo JSON."
+        )
